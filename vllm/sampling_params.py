@@ -24,6 +24,7 @@ class SamplingType(IntEnum):
     GREEDY = 0
     RANDOM = 1
     RANDOM_SEED = 2
+    WATERMARK = 3
 
 
 # maybe make msgspec?
@@ -247,6 +248,12 @@ class SamplingParams(
     bad_words: Optional[list[str]] = None
     _bad_words_token_ids: Optional[list[list[int]]] = None
 
+    # Fields used for watermarking
+    watermark: bool = False
+    prc_n: int = 128
+    fpr: float = 1e-9
+    prc_t: int = 3
+
     @staticmethod
     def from_optional(
         n: Optional[int] = 1,
@@ -382,6 +389,15 @@ class SamplingParams(
 
         # eos_token_id is added to this by the engine
         self._all_stop_token_ids.update(self.stop_token_ids)
+
+        if self.watermark:
+            self.prc_keys = WatermarkSetup(
+                self.prc_n,
+                self.model_id,
+                self.max_tokens,
+                self.fpr,
+                self.prc_t,
+            )
 
     def _verify_args(self) -> None:
         if not isinstance(self.n, int):
@@ -522,6 +538,8 @@ class SamplingParams(
             return SamplingType.GREEDY
         if self.seed is not None:
             return SamplingType.RANDOM_SEED
+        if self.watermark:
+            return SamplingType.WATERMARK
         return SamplingType.RANDOM
 
     @property

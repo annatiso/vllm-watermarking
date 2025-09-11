@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """A layer that samples the next tokens from the model's outputs."""
 import itertools
+import pickle
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -10,6 +12,9 @@ from typing import Optional, Union
 import msgspec
 import torch
 import torch.nn as nn
+import numpy as np
+
+from vllm.model_executor.watermarking.prc import WatermarkSetup, CodewordGen, bin_to_tok, tok_to_bin, token_probs_to_binary_probs, update_sampling_range
 
 import vllm.envs as envs
 from vllm.model_executor.layers.utils import apply_penalties
@@ -71,6 +76,7 @@ class SampleResultArgsType:
     sample_results_dict: SampleResultsDictType
     sampling_metadata: SamplingMetadata
     greedy_samples: Optional[torch.Tensor]
+    watermarking_samples: Optional[torch.Tensor]
 
 
 # Union of non-deferred (single-step scheduling)
@@ -225,6 +231,7 @@ class Sampler(nn.Module):
         self,
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
+        model_id: str
     ) -> Optional[SamplerOutput]:
         """
         Single-step scheduling:
@@ -299,6 +306,7 @@ class Sampler(nn.Module):
             sampling_tensors,
             include_gpu_probs_tensor=self.include_gpu_probs_tensor,
             modify_greedy_probs=self._should_modify_greedy_probs_inplace,
+            model_id = model_id
         )
 
         if self.include_gpu_probs_tensor:
@@ -558,6 +566,32 @@ def _top_k_top_p_multinomial_with_flashinfer(
     )
     return batch_next_token_ids.view(-1, num_samples)
 
+def _bernoulli(
+    probs: torch.Tensor,
+    codeword_bit,
+
+) -> torch.Tensor:
+    num_samples, vocab_size = probs.shape
+    bit_width = (vocab_size - 1).bit_length() #bin_probs.shape[1]
+
+    sampled_tokens = torch.zeros((num_samples,)).int()
+    lbounds = torch.zeros_like(sampled_tokens).int()
+    ubounds = torch.full_like(sampled_tokens, vocab_size).int()
+    thres_bit = 1 << (bit_width - 1)
+    while thres_bit > 0:
+        sampled_tokens <<= 1
+        bit_probs = token_probs_to_binary_probs(thres_bit, lbounds, ubounds, probs)
+        p = bit_probs - (-1)**codeword_bit * torch.minimum(bit_probs, 1 - bit_probs)
+
+        bern = torch.distributions.bernoulli.Bernoulli(probs=p)
+        sampled_bits = bern.sample().int()
+
+        lbounds, ubounds = update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits)
+        sampled_tokens += sampled_bits
+        thres_bit >>= 1
+
+    return sampled_tokens
+
 
 def get_pythonized_sample_results(
         sample_result_args: SampleResultArgsType) -> SampleResultType:
@@ -582,12 +616,14 @@ def get_pythonized_sample_results(
         sampling_metadata,
         greedy_samples,
         multinomial_samples,
+        watermarking_samples,
         sample_results_dict,
     ) = (
         sample_result_args.sample_metadata,
         sample_result_args.sampling_metadata,
         sample_result_args.greedy_samples,
         sample_result_args.multinomial_samples,
+        sample_result_args.watermarking_samples,
         sample_result_args.sample_results_dict,
     )
 
@@ -600,6 +636,8 @@ def get_pythonized_sample_results(
         elif sampling_type in (SamplingType.RANDOM, SamplingType.RANDOM_SEED):
             sample_results = _random_sample(seq_groups,
                                             multinomial_samples[sampling_type])
+        elif sampling_type == SamplingType.WATERMARK:
+            sample_results = _random_sample(seq_groups, watermarking_samples)
         sample_results_dict.update(zip(seq_group_id, sample_results))
 
     return [
@@ -615,6 +653,7 @@ def _sample_with_torch(
     sampling_tensors: SamplingTensors,
     include_gpu_probs_tensor: bool,
     modify_greedy_probs: bool,
+    model_id: str
 ) -> SampleReturnType:
     '''Torch-oriented _sample() implementation.
 
@@ -627,7 +666,6 @@ def _sample_with_torch(
     * Defer Pythonization & preserve GPU-side
       tensors required for Pythonization
     '''
-
     categorized_seq_group_ids: dict[SamplingType, list[int]] = {
         t: []
         for t in SamplingType
@@ -642,6 +680,7 @@ def _sample_with_torch(
     sample_metadata: SampleMetadataType = {}
     multinomial_samples: MultinomialSamplesType = {}
     greedy_samples: Optional[torch.Tensor] = None
+    watermarking_samples: Optional[torch.Tensor] = None
 
     # Create output tensor for sampled token ids.
     if include_gpu_probs_tensor:
@@ -704,6 +743,36 @@ def _sample_with_torch(
                 # Store sampled tokens in output tensor.
                 sampled_token_ids_tensor[long_sample_indices] = \
                     multinomial_samples[sampling_type].to(torch.long)
+        
+        elif sampling_type == SamplingType.WATERMARK:
+            model_id=model_id
+            prc_n=sampling_params.prc_n
+            fpr=sampling_params.fpr
+            prc_t=sampling_params.prc_t
+            max_text_len = sampling_params.max_tokens
+            prc_keys = sampling_params.prc_keys
+            
+            x, y = divmod(sampling_params.current_sample, sampling_params.prc_n)
+            if y == 0:
+                sampling_params.new_prc_codeword(x)
+
+            codeword = sampling_params.codeword
+
+            max_n_in_batch = 1
+            for seq_group in seq_groups:
+                if seq_group.is_prompt:
+                    sampling_params = seq_group.sampling_params
+                    max_n_in_batch = max(max_n_in_batch, sampling_params.n)
+            
+            watermarking_samples = _bernoulli(
+                probs[long_sample_indices],
+                codeword_bit=codeword[y]
+                )
+
+            if sampled_token_ids_tensor is not None:
+                # Store sampled tokens in output tensor.
+                sampled_token_ids_tensor[long_sample_indices] = \
+                    multinomial_samples[sampling_type].to(torch.long)
 
         else:
             raise ValueError(f"Unsupported sampling type: {sampling_type}")
@@ -715,6 +784,7 @@ def _sample_with_torch(
         sample_metadata=sample_metadata,
         multinomial_samples=multinomial_samples,
         greedy_samples=greedy_samples,
+        watermarking_samples=watermarking_samples,
         sample_results_dict=sample_results_dict)
 
     if not sampling_metadata.skip_sampler_cpu_output:
@@ -731,6 +801,31 @@ def _sample_with_torch(
             sampled_token_ids_tensor,
         )
 
+# def _sample_with_watermarking(
+#     probs: torch.Tensor,
+#     logprobs: torch.Tensor,
+#     sampling_metadata: SamplingMetadata,
+#     sampling_tensors: SamplingTensors,
+#     include_gpu_probs_tensor: bool,
+#     modify_greedy_probs: bool,
+#     model_id: str,
+#     n: int,
+#     fpr: float,
+#     prc_t: int,
+#     lam: float = 1.0,
+# ) -> SampleReturnType:
+    
+#     if not os.path.exists(f'keys/{model_id}.pkl'):  # Generate watermark key for the first time and save it to a file
+#         (encoding_key_ori, decoding_key_ori) = KeyGen(n, false_positive_rate=fpr, t=prc_t)  # Sample PRC keys
+#         with open(f'keys/{model_id}.pkl', 'wb') as f:  # Save the keys to a file
+#             pickle.dump((encoding_key_ori, decoding_key_ori), f)
+#         with open(f'keys/{model_id}.pkl', 'rb') as f:  # Load the keys from a file
+#             encoding_key, decoding_key = pickle.load(f)
+#         assert encoding_key[0].all() == encoding_key_ori[0].all()
+#     else:  # Or we can just load the keys from a file
+#         with open(f'keys/{model_id}.pkl', 'rb') as f:
+#             encoding_key, decoding_key = pickle.load(f)
+#         print(f'Loaded PRC keys from file keys/{model_id}.pkl')
 
 def _sample(
     probs: torch.Tensor,
@@ -739,6 +834,7 @@ def _sample(
     sampling_tensors: SamplingTensors,
     include_gpu_probs_tensor: bool,
     modify_greedy_probs: bool,
+    model_id: str
 ) -> SampleReturnType:
     """
     Args:
@@ -752,6 +848,14 @@ def _sample(
             If sampling is skipped, it returns ([], [])
         sampled_token_ids_tensor: A tensor of sampled token ids.
     """
+    # if watermarking:
+    #     return _sample_with_watermarking(probs,
+    #     logprobs,
+    #     sampling_metadata,
+    #     sampling_tensors,
+    #     include_gpu_probs_tensor=include_gpu_probs_tensor,
+    #     modify_greedy_probs=modify_greedy_probs,
+    #     )
     return _sample_with_torch(
         probs,
         logprobs,
@@ -759,6 +863,7 @@ def _sample(
         sampling_tensors,
         include_gpu_probs_tensor=include_gpu_probs_tensor,
         modify_greedy_probs=modify_greedy_probs,
+        model_id=model_id
     )
 
 

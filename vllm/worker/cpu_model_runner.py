@@ -656,6 +656,7 @@ class CPUModelRunner(CPUModelRunnerBase[ModelInputForCPUWithSamplingMetadata]):
         output = self.sampler(
             logits=logits,
             sampling_metadata=model_input.sampling_metadata,
+            model_id=self.model_config.model,
         )
         if self.return_hidden_states:
             # we only need to pass hidden states of most recent token

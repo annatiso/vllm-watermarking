@@ -250,11 +250,6 @@ class SamplingParams(
 
     # Fields used for watermarking
     watermark: bool = False
-<<<<<<< Updated upstream
-    prc_n: int = 128
-    fpr: float = 1e-9
-    prc_t: int = 3
-=======
     prc_n_multiplier: int = 10
     prc_message_length = 2
     prc_fpr: float = 1e-9
@@ -262,7 +257,6 @@ class SamplingParams(
     prc_g = None
     prc_r = None
     prc_noise_rate = None
->>>>>>> Stashed changes
 
     @staticmethod
     def from_optional(

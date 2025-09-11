@@ -1,7 +1,4 @@
-<<<<<<< Updated upstream
-=======
 from dataclasses import dataclass
->>>>>>> Stashed changes
 from typing import Union
 import numpy as np
 import torch
@@ -13,8 +10,6 @@ import galois
 import os
 import pickle
 import torch.nn.functional as F
-<<<<<<< Updated upstream
-=======
 from vllm.sampling_params import SamplingParams
 from vllm.transformers_utils.tokenizer import get_tokenizer
 
@@ -52,7 +47,6 @@ class WatermarkScheme:
 
     def generate_new_codeword(self, seq_group_id, block_id):
         self.prc_codewords[seq_group_id] = CodewordGen(self.prc_enckey) ^ self.prc_a[block_id]
->>>>>>> Stashed changes
 
 GF = galois.GF(2)
 
@@ -153,25 +147,14 @@ def token_probs_to_binary_probs(thres_bit, lbounds: torch.Tensor, ubounds: torch
 
     col_idx = torch.arange(vocab_size, device=probs.device).unsqueeze(0)
 
-<<<<<<< Updated upstream
-    ub = ubounds.unsqueeze(1)
-    lb = lbounds.unsqueeze(1)
-
-    mask_den = (col_idx >= lb) & (col_idx < ub)
-=======
     mask_den = (col_idx >= lbounds) & (col_idx < ubounds)
->>>>>>> Stashed changes
     mask_num = mask_den & ((col_idx & thres_bit) > 0)
 
     num = torch.sum(probs * mask_num, 1)
     den = torch.sum(probs * mask_den, 1)
 
     mask_div = den > 0
-<<<<<<< Updated upstream
-    bin_probs = torch.zeros_like(num)
-=======
     bin_probs = torch.zeros_like(num, device=probs.device)
->>>>>>> Stashed changes
     bin_probs[mask_div] = num[mask_div] / den[mask_div]
 
     return bin_probs
@@ -238,29 +221,6 @@ def KeyGen(n, message_length=512, false_positive_rate=1e-9, t=3, g=None, r=None,
     return encoding_key, decoding_key
 
 
-<<<<<<< Updated upstream
-def WatermarkSetup(n, model_id, message_length=512, max_txt_len=1024, false_positive_rate=1e-9, t=3, g=None, r=None, noise_rate=None):
-    # Set up the watermarking scheme with the given keys.
-    if "/" in model_id:
-        idx = model_id.rfind("/")
-        model_id = model_id[idx + 1:]
-    keys_path = f'vllm/model_executor/watermarking/keys/{model_id}.pkl'
-    if not os.path.exists(keys_path):  # Generate watermark key for the first time and save it to a file
-        encoding_key_ori, decoding_key_ori = KeyGen(n, message_length, false_positive_rate, t, g, r, noise_rate)  # Sample PRC keys
-        with open(keys_path, 'wb') as f:  # Save the keys to a file
-            pickle.dump((encoding_key_ori, decoding_key_ori), f)
-        print(f'Generated PRC keys and stored in file {keys_path}')
-        with open(keys_path, 'rb') as f:  # Load the keys from a file
-            encoding_key, decoding_key = pickle.load(f)
-        assert encoding_key[0].all() == encoding_key_ori[0].all()
-    else:  # Or we can just load the keys from a file
-        with open(keys_path, 'rb') as f:
-            encoding_key, decoding_key = pickle.load(f)
-    print(f'Loaded PRC keys from file {keys_path}')
-    
-    n_blocks = int(np.ceil(max_txt_len / n))
-    a_matrix = torch.from_numpy(np.array([np.random.randint(0, 2, size=n) for _ in range(n_blocks)]))
-=======
 def WatermarkSetup(n, model_id, message_length=32, max_txt_len=1024, false_positive_rate=1e-9, t=3, g=None, r=None, noise_rate=None):
     # Set up the watermarking scheme with the given keys.
     model_id = model_id.replace("/", "::")
@@ -280,7 +240,6 @@ def WatermarkSetup(n, model_id, message_length=32, max_txt_len=1024, false_posit
             encoding_key, decoding_key, a_matrix = pickle.load(f)
     print(f'Loaded PRC keys from file {keys_path}')
 
->>>>>>> Stashed changes
     return (encoding_key, decoding_key, a_matrix)
 
 
@@ -410,11 +369,6 @@ def DetectModel(keys_folder, text, max_txt_len=1024, max_bp_iter=None):
     for filename in os.listdir(keys_folder):
         if filename.endswith('.pkl'):
             model_id = filename[:-4]
-<<<<<<< Updated upstream
-            with open(os.path.join(keys_folder, filename), 'rb') as f:
-                _, decoding_key, a_matrix = pickle.load(f)
-            if WatDetect(decoding_key, a_matrix, text, max_txt_len, max_bp_iter):
-=======
             model_id = model_id.replace("::", "/")
             model_tokenizer = get_tokenizer(model_id)  # Replace with appropriate model tokenizer
             tokenized_text = model_tokenizer.encode(text)
@@ -425,7 +379,6 @@ def DetectModel(keys_folder, text, max_txt_len=1024, max_bp_iter=None):
                 _, decoding_key, a_matrix = pickle.load(f)
             print(f'Checking model {model_id}...')
             if WatDetect(decoding_key, a_matrix, bit_text, max_txt_len, max_bp_iter):
->>>>>>> Stashed changes
                 if detected_model is not None:
                     print(f"Warning: multiple models detected: {detected_model} and {model_id}")
                 detected_model = model_id

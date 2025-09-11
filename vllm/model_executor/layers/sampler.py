@@ -568,39 +568,19 @@ def _top_k_top_p_multinomial_with_flashinfer(
 
 def _bernoulli(
     probs: torch.Tensor,
-<<<<<<< Updated upstream
-    codeword_bit,
-
-=======
     codewords,
     bit_ids: torch.Tensor,
->>>>>>> Stashed changes
 ) -> torch.Tensor:
     num_samples, vocab_size = probs.shape
     bit_width = (vocab_size - 1).bit_length() #bin_probs.shape[1]
 
-<<<<<<< Updated upstream
-    sampled_tokens = torch.zeros((num_samples,)).int()
-    lbounds = torch.zeros_like(sampled_tokens).int()
-    ubounds = torch.full_like(sampled_tokens, vocab_size).int()
-=======
     sampled_tokens = torch.zeros((num_samples,1), device=probs.device).long()
     lbounds = torch.zeros_like(sampled_tokens, device=probs.device).long()
     ubounds = torch.full_like(sampled_tokens, vocab_size, device=probs.device).long()
->>>>>>> Stashed changes
     thres_bit = 1 << (bit_width - 1)
     while thres_bit > 0:
         sampled_tokens <<= 1
         bit_probs = token_probs_to_binary_probs(thres_bit, lbounds, ubounds, probs)
-<<<<<<< Updated upstream
-        p = bit_probs - (-1)**codeword_bit * torch.minimum(bit_probs, 1 - bit_probs)
-
-        bern = torch.distributions.bernoulli.Bernoulli(probs=p)
-        sampled_bits = bern.sample().int()
-
-        lbounds, ubounds = update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits)
-        sampled_tokens += sampled_bits
-=======
         p = bit_probs - (-1)**codewords[torch.arange(num_samples), bit_ids] * torch.minimum(bit_probs, 1 - bit_probs)
 
         bern = torch.distributions.bernoulli.Bernoulli(probs=p) #can we set device?
@@ -609,7 +589,6 @@ def _bernoulli(
         lbounds, ubounds = update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits)
         sampled_tokens += sampled_bits
         bit_ids += 1
->>>>>>> Stashed changes
         thres_bit >>= 1
 
     return sampled_tokens
@@ -767,36 +746,6 @@ def _sample_with_torch(
                     multinomial_samples[sampling_type].to(torch.long)
         
         elif sampling_type == SamplingType.WATERMARK:
-<<<<<<< Updated upstream
-            model_id=model_id
-            prc_n=sampling_params.prc_n
-            fpr=sampling_params.fpr
-            prc_t=sampling_params.prc_t
-            max_text_len = sampling_params.max_tokens
-            prc_keys = sampling_params.prc_keys
-            
-            x, y = divmod(sampling_params.current_sample, sampling_params.prc_n)
-            if y == 0:
-                sampling_params.new_prc_codeword(x)
-
-            codeword = sampling_params.codeword
-
-            max_n_in_batch = 1
-            for seq_group in seq_groups:
-                if seq_group.is_prompt:
-                    sampling_params = seq_group.sampling_params
-                    max_n_in_batch = max(max_n_in_batch, sampling_params.n)
-            
-            watermarking_samples = _bernoulli(
-                probs[long_sample_indices],
-                codeword_bit=codeword[y]
-                )
-
-            if sampled_token_ids_tensor is not None:
-                # Store sampled tokens in output tensor.
-                sampled_token_ids_tensor[long_sample_indices] = \
-                    multinomial_samples[sampling_type].to(torch.long)
-=======
             max_token_bits = None
             n_multiplier = None
 
@@ -846,7 +795,6 @@ def _sample_with_torch(
                 # Store sampled tokens in output tensor.
                 sampled_token_ids_tensor[
                     long_sample_indices] = watermarking_samples.unsqueeze(-1)
->>>>>>> Stashed changes
 
         else:
             raise ValueError(f"Unsupported sampling type: {sampling_type}")

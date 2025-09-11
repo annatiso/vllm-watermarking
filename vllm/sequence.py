@@ -16,6 +16,7 @@ import torch
 
 from vllm.inputs import SingletonInputs
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.watermarking.prc import WatermarkScheme
 from vllm.multimodal import MultiModalKwargs, MultiModalPlaceholderDict
 from vllm.pooling_params import PoolingParams
 from vllm.prompt_adapter.request import PromptAdapterRequest
@@ -761,6 +762,8 @@ class SequenceGroup:
 
         self.cached_request_output = None
 
+        self.watermark_scheme: Optional[WatermarkScheme] = None
+
     @property
     def prompt(self) -> Optional[str]:
         return self.first_seq.prompt
@@ -961,6 +964,13 @@ class SequenceGroup:
     def uses_prompt_embeds(self) -> bool:
         """Returns True if the sequence group uses input embeds."""
         return any(seq.data.prompt_embeds is not None for seq in self.seqs)
+    
+    def init_watermark_scheme(self, model_id: str, max_token_bits: int):
+        self.watermark_scheme = WatermarkScheme(
+            model_id=model_id,
+            max_token_bits=max_token_bits,
+            sampling_params=self.sampling_params,
+        )
 
 
 class SequenceGroupMetadataDelta(
@@ -1047,6 +1057,9 @@ class SequenceGroupMetadata(
     # TODO: We should maintain this states out of the sequence group.
     num_speculative_tokens: Optional[int] = None
 
+    ### watermarking fields ###
+    watermark_scheme: Optional[SequenceGroup] = None
+
     def __post_init__(self):
         if self.seq_data is not None and self.token_chunk_size is None:
             if self.is_prompt:
@@ -1054,6 +1067,9 @@ class SequenceGroupMetadata(
                     self.seq_data.values())).get_len()
             else:
                 self.token_chunk_size = 1
+    
+    def add_watermark_scheme(self, watermark_scheme: WatermarkScheme):
+        self.watermark_scheme = watermark_scheme
 
     @property
     def lora_int_id(self) -> int:

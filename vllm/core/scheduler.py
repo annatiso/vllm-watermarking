@@ -1645,6 +1645,12 @@ class Scheduler:
                     token_chunk_size=token_chunk_size,
                     computed_block_nums=common_computed_block_nums,
                 )
+
+            if seq_group.sampling_params.watermark:
+                seq_group_metadata.add_watermark_scheme(
+                    seq_group.watermark_scheme
+                )
+                
             seq_group_metadata_list.append(seq_group_metadata)
 
             if allow_async_output_proc:

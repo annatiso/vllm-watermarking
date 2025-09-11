@@ -568,19 +568,31 @@ def _top_k_top_p_multinomial_with_flashinfer(
 
 def _bernoulli(
     probs: torch.Tensor,
+<<<<<<< Updated upstream
     codeword_bit,
 
+=======
+    codewords,
+    bit_ids: torch.Tensor,
+>>>>>>> Stashed changes
 ) -> torch.Tensor:
     num_samples, vocab_size = probs.shape
     bit_width = (vocab_size - 1).bit_length() #bin_probs.shape[1]
 
+<<<<<<< Updated upstream
     sampled_tokens = torch.zeros((num_samples,)).int()
     lbounds = torch.zeros_like(sampled_tokens).int()
     ubounds = torch.full_like(sampled_tokens, vocab_size).int()
+=======
+    sampled_tokens = torch.zeros((num_samples,1), device=probs.device).long()
+    lbounds = torch.zeros_like(sampled_tokens, device=probs.device).long()
+    ubounds = torch.full_like(sampled_tokens, vocab_size, device=probs.device).long()
+>>>>>>> Stashed changes
     thres_bit = 1 << (bit_width - 1)
     while thres_bit > 0:
         sampled_tokens <<= 1
         bit_probs = token_probs_to_binary_probs(thres_bit, lbounds, ubounds, probs)
+<<<<<<< Updated upstream
         p = bit_probs - (-1)**codeword_bit * torch.minimum(bit_probs, 1 - bit_probs)
 
         bern = torch.distributions.bernoulli.Bernoulli(probs=p)
@@ -588,6 +600,16 @@ def _bernoulli(
 
         lbounds, ubounds = update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits)
         sampled_tokens += sampled_bits
+=======
+        p = bit_probs - (-1)**codewords[torch.arange(num_samples), bit_ids] * torch.minimum(bit_probs, 1 - bit_probs)
+
+        bern = torch.distributions.bernoulli.Bernoulli(probs=p) #can we set device?
+        sampled_bits = bern.sample().unsqueeze(-1).long()
+
+        lbounds, ubounds = update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits)
+        sampled_tokens += sampled_bits
+        bit_ids += 1
+>>>>>>> Stashed changes
         thres_bit >>= 1
 
     return sampled_tokens
@@ -745,6 +767,7 @@ def _sample_with_torch(
                     multinomial_samples[sampling_type].to(torch.long)
         
         elif sampling_type == SamplingType.WATERMARK:
+<<<<<<< Updated upstream
             model_id=model_id
             prc_n=sampling_params.prc_n
             fpr=sampling_params.fpr
@@ -773,6 +796,57 @@ def _sample_with_torch(
                 # Store sampled tokens in output tensor.
                 sampled_token_ids_tensor[long_sample_indices] = \
                     multinomial_samples[sampling_type].to(torch.long)
+=======
+            max_token_bits = None
+            n_multiplier = None
+
+            for i, seq_group in enumerate(seq_groups):
+                if i == 0:
+                    max_token_bits = seq_group.watermark_scheme.max_token_bits
+                    n_multiplier = seq_group.watermark_scheme.n_multiplier
+                elif max_token_bits != seq_group.watermark_scheme.max_token_bits:
+                    logger.warning("Sequence groups with different watermark max_token_bits cannot be batched together.")
+                elif n_multiplier != seq_group.watermark_scheme.n_multiplier:
+                    logger.warning("Sequence groups with different watermark n_multiplier cannot be batched together.")
+
+            if (probs.shape[1] - 1).bit_length() != max_token_bits:
+                logger.warning(f"Vocab bitcount {(probs.shape[1] - 1).bit_length()} does not match the one used in watermark scheme {max_token_bits}.")
+            
+            seq_lens = []
+            for seq_group in seq_groups:
+                for seq_id in seq_group.seq_ids:
+                    seq_data = seq_group.seq_data[seq_id]
+                    seq_lens.append(len(seq_data.output_token_ids_array))
+            seq_lens = torch.tensor(seq_lens, device=logprobs.device)[long_sample_indices]
+
+            seq_bitcounts = seq_lens * max_token_bits
+            prc_n = n_multiplier * max_token_bits
+            block_ids, bit_ids = seq_bitcounts // prc_n, seq_bitcounts % prc_n
+            
+            codewords = torch.zeros((num_tokens, prc_n), device=logprobs.device)
+            sorted_sample_indices, _ = torch.sort(long_sample_indices)
+            i = 0
+            count = 0
+            for seq_group in seq_groups:
+                for s_id in seq_group.seq_ids:
+                    if count == sorted_sample_indices[i]:
+                        if bit_ids[i] == 0:
+                            seq_group.watermark_scheme.generate_new_codeword(s_id, block_ids[i])
+                        codewords[i] = seq_group.watermark_scheme.prc_codewords[s_id]     #.detach().clone()
+                        i += 1
+                    count += 1
+            
+            watermarking_samples = _bernoulli(
+                probs[long_sample_indices],
+                codewords,
+                bit_ids,
+            )
+
+            if sampled_token_ids_tensor is not None:
+                # Store sampled tokens in output tensor.
+                sampled_token_ids_tensor[
+                    long_sample_indices] = watermarking_samples.unsqueeze(-1)
+>>>>>>> Stashed changes
 
         else:
             raise ValueError(f"Unsupported sampling type: {sampling_type}")

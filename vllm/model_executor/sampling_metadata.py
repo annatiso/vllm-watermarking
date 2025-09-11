@@ -6,9 +6,10 @@ from typing import Optional
 
 import torch
 
+from vllm.model_executor.watermarking.prc import WatermarkScheme
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.sequence import (VLLM_TOKEN_ID_ARRAY_TYPE, SequenceData,
-                           SequenceGroupMetadata)
+                           SequenceGroupMetadata, SequenceGroup)
 from vllm.utils import (PyObjectCache, async_tensor_h2d,
                         is_pin_memory_available, make_tensor_with_pad)
 
@@ -48,6 +49,9 @@ class SequenceGroupToSample:
     # Sample token indices from logits. Empty if sampling is not required.
     sample_indices: list[int]
 
+    ### watermarking fields ###
+    watermark_scheme: Optional[WatermarkScheme] = None
+
     @property
     def do_sample(self):
         return len(self.sample_indices) > 0
@@ -58,6 +62,9 @@ class SequenceGroupToSample:
         if self.is_prompt:
             assert self.seq_len is not None
             assert self.query_len is not None
+    
+    def add_watermark_scheme(self, watermark_scheme: WatermarkScheme):
+        self.watermark_scheme = watermark_scheme
 
 
 def gen_seq_group_to_sample_builder(num_seqs: int):
@@ -358,6 +365,10 @@ def _prepare_seq_groups(
                 prompt_logprob_indices=list(prompt_logprob_indices),
                 sample_indices=list(sample_indices),
             )
+        
+        if seq_group_metadata.sampling_params.watermark:
+            # Copy watermarking scheme
+            sample_obj.add_watermark_scheme(seq_group_metadata.watermark_scheme)
 
         seq_groups.append(sample_obj)
 

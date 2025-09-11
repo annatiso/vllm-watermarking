@@ -825,6 +825,10 @@ class LLMEngine:
             encoder_seq=encoder_seq,
             priority=priority,
             draft_size=draft_size)
+    
+        if seq_group.sampling_params.watermark:
+            model_max_token_bits = (self.model_config.get_vocab_size() - 1).bit_length()
+            seq_group.init_watermark_scheme(self.model_config.model, model_max_token_bits)
 
         return seq_group
 

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Union
+from typing import Union, Optional, Any
 import numpy as np
 import torch
 from scipy.sparse import csr_matrix
@@ -22,7 +22,7 @@ class WatermarkScheme:
         ):
         self.model_id = model_id
         self.max_token_bits = max_token_bits
-        self.n_multiplier = sampling_params.prc_n_multiplier
+        self.n = sampling_params.prc_n
         self.message_length = sampling_params.prc_message_length
         self.max_tokens = sampling_params.max_tokens
         self.fpr = sampling_params.prc_fpr
@@ -33,10 +33,10 @@ class WatermarkScheme:
 
         ### setup watermarking scheme ###
         self.prc_enckey, self.prc_deckey, self.prc_a = WatermarkSetup(
-            n = self.n_multiplier * self.max_token_bits,
+            n = self.n,
             model_id = self.model_id,
-            message_length = self.message_length * self.max_token_bits,
-            max_txt_len = self.max_tokens * self.max_token_bits,
+            message_length = self.message_length,
+            max_txt_len = self.max_tokens,
             false_positive_rate = self.fpr,
             t = self.t,
             g = self.g,
@@ -45,8 +45,8 @@ class WatermarkScheme:
         )
         self.prc_codewords: dict[int, torch.Tensor] = {}    # seq_group_id -> codeword
 
-    def generate_new_codeword(self, seq_group_id, block_id):
-        self.prc_codewords[seq_group_id] = CodewordGen(self.prc_enckey) ^ self.prc_a[block_id]
+    def generate_new_codeword(self, seq_id, block_id):
+        self.prc_codewords[seq_id] = CodewordGen(self.prc_enckey) ^ self.prc_a[block_id]
 
 GF = galois.GF(2)
 
@@ -73,15 +73,6 @@ def boolean_row_reduce(A, print_progress=False):
     if print_progress: print()
     return perm[:k]
 
-
-def str_to_bin(string):
-    bin_str = ''.join(format(i, '08b') for i in bytearray(string, encoding ='utf-8'))
-    return [int(b) for b in bin_str]
-
-def bin_to_str(bin_list):
-    bin_str = ''.join(map(str, bin_list))
-    byte_array = bytearray(int(bin_str[i:i+8], 2) for i in range(0, len(bin_str), 8) if bin_str[i:i+8]!='00000000')
-    return byte_array.decode('utf-8')
 
 def tok_to_bin(
     token: int, 
@@ -141,6 +132,44 @@ def bin_to_tok(
         binary = ''.join(str(int(bit)) for bit in binary)
     
     return int(binary, 2)
+
+def tokenized_to_bits(tokenized_x: torch.Tensor, token_bits: int) -> torch.Tensor:
+    """Convert a batch of tokenized sequences to their bit representations."""
+
+    *rest, seq_len = tokenized_x.shape
+    bit_len = seq_len * token_bits
+
+    # Expand tokens to bits using broadcasting and bitwise operations
+    shifts = torch.arange(token_bits - 1, -1, -1, device=tokenized_x.device)
+    bits = ((tokenized_x.unsqueeze(-1) >> shifts) & 1).reshape((*rest, bit_len)).to(torch.int8)
+
+    return bits
+
+def bits_to_signed(x: torch.Tensor):
+    return (2 * x - 1)
+
+def decoding_key_to_bitwise(
+    token_bits: int,
+    generator_matrix,
+    parity_check_matrix,
+    one_time_pad,
+    false_positive_rate_key,
+    noise_rate,
+    test_tokens,
+    g,
+    max_bp_iter_key,
+    t,
+):
+    gm_bit = tokenized_to_bits(torch.tensor(generator_matrix, dtype=torch.long), token_bits)
+    otp_bit = tokenized_to_bits(torch.tensor(one_time_pad, dtype=torch.long), token_bits)
+    fpr_key_bit = false_positive_rate_key
+    noise_rate_bit = noise_rate / token_bits
+    test_tokens_bit = tokenized_to_bits(torch.tensor(test_tokens, dtype=torch.long), token_bits)
+    g_bit = g * token_bits
+    max_bp_iter_key_bit = max_bp_iter_key
+    t_bit = t * token_bits
+    return (gm_bit, parity_check_matrix, otp_bit, fpr_key_bit, noise_rate_bit, test_tokens_bit, g_bit, max_bp_iter_key_bit, t_bit) 
+
 def token_probs_to_binary_probs(thres_bit, lbounds: torch.Tensor, ubounds: torch.Tensor, probs: torch.Tensor):
 
     vocab_size = probs.shape[1]
@@ -177,7 +206,9 @@ def update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits):
 # noise_rate - amount of noise for Encode to add to codewords. larger values help pseudorandomness
 def KeyGen(n, message_length=512, false_positive_rate=1e-9, t=3, g=None, r=None, noise_rate=None):
     # Set basic scheme parameters
+    print("False positive rate:", false_positive_rate)
     num_test_bits = int(np.ceil(np.log2(1 / false_positive_rate)))
+    print("Number of test bits:", num_test_bits)
     secpar = int(np.log2(binom(n, t)))
     if g is None: g = secpar
     # if noise_rate is None: noise_rate = np.exp(lambertw(-np.log(2) / secpar, -1)).real
@@ -259,12 +290,12 @@ def Encode(encoding_key, message=None):
 
     error = GF(np.random.binomial(1, noise_rate, n))
 
-    return 1 - 2 * torch.tensor(payload @ generator_matrix.T + one_time_pad + error, dtype=float)
+    return torch.tensor(payload @ generator_matrix.T + one_time_pad + error, dtype=float)
 
 
 def CodewordGen(encoding_key, message=None):
     encoding_result = Encode(encoding_key, message)
-    processed_codeword = torch.where(encoding_result == -1, 0, encoding_result).to(dtype=int)
+    processed_codeword = encoding_result.to(dtype=int)
     return processed_codeword
 
 ### Detector
@@ -338,20 +369,21 @@ def Decode(decoding_key, posteriors, print_progress=False, max_bp_iter=None):
 
     if not (recovered_string[:len(test_bits)] == test_bits).all():
         return None
+    print(np.mean(confidences))
     return np.array(recovered_string[len(test_bits) + g:])
 
 
 def WatDetect(decoding_key, a_matrix, text, max_txt_len, max_bp_iter):
-    generator_matrix, _, _, _, _, _, _, _, _ = decoding_key
     txt_len = len(text)
-    n = generator_matrix.shape[0]
+    n = a_matrix.shape[1]
     n_blocks = int(np.ceil(max_txt_len / n))
-    for i in range(txt_len):
+    for i in range(0, txt_len):
+        padded_text = torch.zeros((n,)).long()
         for j in range(i+1, min(i + n, txt_len+1)):
+            padded_text[j-i-1] = text[j-1] % 2
             for k in range(n_blocks):
-                padded_text = F.pad(text[i:j], (0, n - (j - i)), value=0)
                 xor_result = padded_text ^ a_matrix[k]
-                xor_result_processed = torch.where(xor_result == 0, -1, xor_result)
+                xor_result_processed = bits_to_signed(xor_result)
                 decoded = Decode(decoding_key, xor_result_processed, print_progress=False, max_bp_iter=max_bp_iter)
                 if decoded is not None:
                     return True
@@ -364,22 +396,40 @@ def WatDetect(decoding_key, a_matrix, text, max_txt_len, max_bp_iter):
 # text - The tokens corresponding to the text of which model is to be detected.
 ## Returns:
 # detected_model - The model that produced the message. If no model can be recognised, outputs None; if multiple models are detected, outputs a warning and returns one of them.
-def DetectModel(keys_folder, text, max_txt_len=1024, max_bp_iter=None):
+def DetectModel(keys_folder, text, max_txt_len=256, max_bp_iter=None):
     detected_model = None
     for filename in os.listdir(keys_folder):
         if filename.endswith('.pkl'):
             model_id = filename[:-4]
             model_id = model_id.replace("::", "/")
             model_tokenizer = get_tokenizer(model_id)  # Replace with appropriate model tokenizer
-            tokenized_text = model_tokenizer.encode(text)
-            vocab_size = model_tokenizer.vocab_size
-            bit_width = (vocab_size - 1).bit_length()
-            bit_text = torch.tensor([int(i) for token in tokenized_text for i in format(token, f'0{bit_width}b')])
+            tokenized_text = torch.tensor(model_tokenizer.encode(text))
+            # vocab_size = model_tokenizer.vocab_size
+            # bit_width = (vocab_size - 1).bit_length()
+            # bit_text = tokenized_to_bits(tokenized_text, bit_width)
             with open(os.path.join(keys_folder, filename), 'rb') as f:
                 _, decoding_key, a_matrix = pickle.load(f)
             print(f'Checking model {model_id}...')
-            if WatDetect(decoding_key, a_matrix, bit_text, max_txt_len, max_bp_iter):
+            if WatDetect(decoding_key, a_matrix, tokenized_text, max_txt_len, max_bp_iter):
                 if detected_model is not None:
                     print(f"Warning: multiple models detected: {detected_model} and {model_id}")
                 detected_model = model_id
+    if detected_model is None:
+        print("No model detected.")
     return detected_model
+
+def DetectWatermark(decoding_key, a_matrix, text, max_txt_len=256, max_bp_iter=None):
+    txt_len = len(text)
+    n = a_matrix.shape[1]
+    n_blocks = int(np.ceil(max_txt_len / n))
+    for i in range(0, txt_len):
+        padded_text = torch.zeros((n,)).long()
+        for j in range(i+1, min(i + n, txt_len+1)):
+            padded_text[j-i-1] = text[j-1] % 2
+            for k in range(n_blocks):
+                xor_result = padded_text ^ a_matrix[k]
+                xor_result_processed = bits_to_signed(xor_result)
+                decoded = Detect(decoding_key, xor_result_processed)
+                if decoded is not None:
+                    return True
+    return False

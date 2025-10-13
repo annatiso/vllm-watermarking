@@ -525,18 +525,11 @@ def _random_sample(
     return results
 
 
-# torch.multinomial forces a GPU<->CPU sync.
-# Therefore, we use an optimized implementation instead.
-# Note that we always sample with replacement.
-# probs will be modified in place, but this is fine, as we pass
-# in a copy already.
-def _multinomial(
+def _generate_q(
     probs: torch.Tensor,
     num_samples: int,
     seq_groups: Optional[list[SequenceGroupToSample]] = None,
 ) -> torch.Tensor:
-    if num_samples > 1:
-        probs = probs.repeat_interleave(num_samples, dim=0)
     q = torch.empty_like(probs)
     if seq_groups is None:
         q.exponential_()
@@ -549,7 +542,33 @@ def _multinomial(
             q[sample_idx:sample_idx +
               stride].exponential_(generator=seq_group.generator)
             sample_idx += stride
-    return probs.div_(q).argmax(dim=1).view(-1, num_samples)
+    return q
+
+
+# torch.multinomial forces a GPU<->CPU sync.
+# Therefore, we use an optimized implementation instead.
+# Note that we always sample with replacement.
+# probs will be modified in place, but this is fine, as we pass
+# in a copy already.
+def _multinomial(
+    probs: torch.Tensor,
+    num_samples: int,
+    seq_groups: Optional[list[SequenceGroupToSample]] = None,
+    prc_bits: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if num_samples > 1 and prc_bits is None:
+        probs = probs.repeat_interleave(num_samples, dim=0)
+
+    q = _generate_q(probs, num_samples, seq_groups)
+    sampled = probs.div_(q).argmax(dim=1)
+    if prc_bits is None:
+        return sampled.view(-1, num_samples)
+    
+    resample_mask = (sampled & 1) != prc_bits
+    if resample_mask.any():
+        q = _generate_q(probs, num_samples, seq_groups)
+        sampled[resample_mask] = probs.div_(q).argmax(dim=1)[resample_mask]
+    return sampled.view(-1, num_samples)
 
 
 def _top_k_top_p_multinomial_with_flashinfer(
@@ -746,49 +765,52 @@ def _sample_with_torch(
                     multinomial_samples[sampling_type].to(torch.long)
         
         elif sampling_type == SamplingType.WATERMARK:
-            max_token_bits = None
-            n_multiplier = None
+            max_n_in_batch = 1
+            for seq_group in seq_groups:
+                if seq_group.is_prompt:
+                    sampling_params = seq_group.sampling_params
+                    max_n_in_batch = max(max_n_in_batch, sampling_params.n)
+   
+            id2seq: list[tuple[SequenceGroupToSample, int]] = []
+            for seq_group in sampling_metadata.seq_groups:
+                for seq_id in seq_group.seq_ids:
+                    id2seq.append((seq_group, seq_id))
+            
+            sample_seqs: list[tuple[SequenceGroupToSample, int]] = [id2seq[i] for i in sample_indices]
+            prc_n = None
 
             for i, seq_group in enumerate(seq_groups):
                 if i == 0:
-                    max_token_bits = seq_group.watermark_scheme.max_token_bits
-                    n_multiplier = seq_group.watermark_scheme.n_multiplier
-                elif max_token_bits != seq_group.watermark_scheme.max_token_bits:
-                    logger.warning("Sequence groups with different watermark max_token_bits cannot be batched together.")
-                elif n_multiplier != seq_group.watermark_scheme.n_multiplier:
-                    logger.warning("Sequence groups with different watermark n_multiplier cannot be batched together.")
+                    prc_n = seq_group.watermark_scheme.n
+                elif prc_n != seq_group.watermark_scheme.n:
+                    logger.warning("Sequence groups with different watermark n cannot be batched together.")
+            
+            #if (probs.shape[1] - 1).bit_length() != max_token_bits:
+            #    logger.warning(f"Vocab bitcount {(probs.shape[1] - 1).bit_length()} does not match the one used in watermark scheme {max_token_bits}.")
+            
+            seq_lens = torch.tensor(
+                [
+                    len(seq_group.seq_data[seq_id].output_token_ids_array)
+                    for seq_group, seq_id in sample_seqs
+                ]
+                , device=logprobs.device
+            )
 
-            if (probs.shape[1] - 1).bit_length() != max_token_bits:
-                logger.warning(f"Vocab bitcount {(probs.shape[1] - 1).bit_length()} does not match the one used in watermark scheme {max_token_bits}.")
+            #seq_bitcounts = seq_lens
+            #prc_n = prc_n
+            block_ids, tok_ids = seq_lens // prc_n, seq_lens % prc_n
             
-            seq_lens = []
-            for seq_group in seq_groups:
-                for seq_id in seq_group.seq_ids:
-                    seq_data = seq_group.seq_data[seq_id]
-                    seq_lens.append(len(seq_data.output_token_ids_array))
-            seq_lens = torch.tensor(seq_lens, device=logprobs.device)[long_sample_indices]
-
-            seq_bitcounts = seq_lens * max_token_bits
-            prc_n = n_multiplier * max_token_bits
-            block_ids, bit_ids = seq_bitcounts // prc_n, seq_bitcounts % prc_n
+            codewords = torch.zeros((num_tokens, prc_n), device=logprobs.device).long()
+            for i in range(num_tokens):
+                seq_group, seq_id = sample_seqs[i]
+                if tok_ids[i] == 0:
+                    seq_group.watermark_scheme.generate_new_codeword(seq_id, block_ids[i])
+                codewords[i] = seq_group.watermark_scheme.prc_codewords[seq_id]
             
-            codewords = torch.zeros((num_tokens, prc_n), device=logprobs.device)
-            sorted_sample_indices, _ = torch.sort(long_sample_indices)
-            i = 0
-            count = 0
-            for seq_group in seq_groups:
-                for s_id in seq_group.seq_ids:
-                    if count == sorted_sample_indices[i]:
-                        if bit_ids[i] == 0:
-                            seq_group.watermark_scheme.generate_new_codeword(s_id, block_ids[i])
-                        codewords[i] = seq_group.watermark_scheme.prc_codewords[s_id]     #.detach().clone()
-                        i += 1
-                    count += 1
-            
-            watermarking_samples = _bernoulli(
+            watermarking_samples = _multinomial(
                 probs[long_sample_indices],
-                codewords,
-                bit_ids,
+                max_n_in_batch,
+                prc_bits=codewords[torch.arange(num_tokens), tok_ids],
             )
 
             if sampled_token_ids_tensor is not None:

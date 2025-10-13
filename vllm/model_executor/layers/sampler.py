@@ -581,10 +581,14 @@ def _bernoulli(
     while thres_bit > 0:
         sampled_tokens <<= 1
         bit_probs = token_probs_to_binary_probs(thres_bit, lbounds, ubounds, probs)
-        p = bit_probs - (-1)**codewords[torch.arange(num_samples), bit_ids] * torch.minimum(bit_probs, 1 - bit_probs)
+        p = bit_probs
+        # p = bit_probs - (-1)**codewords[torch.arange(num_samples), bit_ids] * torch.minimum(bit_probs, 1 - bit_probs)
 
         bern = torch.distributions.bernoulli.Bernoulli(probs=p) #can we set device?
         sampled_bits = bern.sample().unsqueeze(-1).long()
+
+        # if sampled bit does not match codeword bit, reject it and resample with prob p; else keep it
+        sampled_bits = torch.where(codewords[:, bit_ids].unsqueeze(-1) == sampled_bits, sampled_bits, (bern.sample().unsqueeze(-1).long()))
 
         lbounds, ubounds = update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits)
         sampled_tokens += sampled_bits

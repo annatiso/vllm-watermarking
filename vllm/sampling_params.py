@@ -250,7 +250,7 @@ class SamplingParams(
 
     # Fields used for watermarking
     watermark: bool = False
-    prc_n_multiplier: int = 10
+    prc_n_multiplier: int = 3
     prc_message_length = 2
     prc_fpr: float = 1e-9
     prc_t: int = 3
@@ -393,15 +393,6 @@ class SamplingParams(
 
         # eos_token_id is added to this by the engine
         self._all_stop_token_ids.update(self.stop_token_ids)
-
-        if self.watermark:
-            self.prc_keys = WatermarkSetup(
-                self.prc_n,
-                self.model_id,
-                self.max_tokens,
-                self.fpr,
-                self.prc_t,
-            )
 
     def _verify_args(self) -> None:
         if not isinstance(self.n, int):

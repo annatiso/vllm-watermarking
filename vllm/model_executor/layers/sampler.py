@@ -588,7 +588,8 @@ def _bernoulli(
         sampled_bits = bern.sample().unsqueeze(-1).long()
 
         # if sampled bit does not match codeword bit, reject it and resample with prob p; else keep it
-        sampled_bits = torch.where(codewords[:, bit_ids].unsqueeze(-1) == sampled_bits, sampled_bits, (bern.sample().unsqueeze(-1).long()))
+        resample_mask = codewords[torch.arange(num_samples), bit_ids].unsqueeze(-1).long() != sampled_bits
+        sampled_bits[resample_mask] = bern.sample().unsqueeze(-1).long()[resample_mask]
 
         lbounds, ubounds = update_sampling_range(thres_bit, lbounds, ubounds, sampled_bits)
         sampled_tokens += sampled_bits
@@ -748,7 +749,7 @@ def _sample_with_torch(
                 # Store sampled tokens in output tensor.
                 sampled_token_ids_tensor[long_sample_indices] = \
                     multinomial_samples[sampling_type].to(torch.long)
-        
+                
         elif sampling_type == SamplingType.WATERMARK:
             max_token_bits = None
             n_multiplier = None

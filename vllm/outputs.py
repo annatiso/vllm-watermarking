@@ -43,6 +43,7 @@ class CompletionOutput:
     finish_reason: Optional[str] = None
     stop_reason: Union[int, str, None] = None
     lora_request: Optional[LoRARequest] = None
+    prcs: Optional[list[torch.Tensor]] = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -54,7 +55,8 @@ class CompletionOutput:
                 f"cumulative_logprob={self.cumulative_logprob}, "
                 f"logprobs={self.logprobs}, "
                 f"finish_reason={self.finish_reason}, "
-                f"stop_reason={self.stop_reason})")
+                f"stop_reason={self.stop_reason}), "
+                f"prcs={self.prcs})")
 
 
 @dataclass
@@ -221,6 +223,7 @@ class RequestOutput:
         include_logprobs = sampling_params.logprobs is not None
         text_buffer_length = sampling_params.output_text_buffer_length
         delta = sampling_params.output_kind == RequestOutputKind.DELTA
+        watermark = sampling_params.watermark
 
         outputs = []
         include_prompt = True
@@ -236,6 +239,8 @@ class RequestOutput:
             num_cached_tokens = seq.data.get_num_cached_tokens()
 
             output_logprobs = seq.output_logprobs if include_logprobs else None
+
+            prcs = seq_group.watermark_scheme.prc_history[seq.seq_id] if watermark else None
 
             if delta:
                 # Slice logprobs delta if applicable
@@ -262,7 +267,8 @@ class RequestOutput:
                                          cumulative_logprob=None,
                                          logprobs=None,
                                          finish_reason=None,
-                                         stop_reason=None))
+                                         stop_reason=None,
+                                         prcs=prcs))
                 output = cached_outputs[i]
 
                 # Init cached output object
@@ -289,7 +295,8 @@ class RequestOutput:
                     seq.get_cumulative_logprob() if include_logprobs else None,
                     output_logprobs,
                     SequenceStatus.get_finished_reason(seq.status),
-                    seq.stop_reason)
+                    seq.stop_reason,
+                    prcs=prcs)
 
             outputs.append(output)
 

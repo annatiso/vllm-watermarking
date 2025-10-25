@@ -1133,6 +1133,7 @@ class SequenceOutput(
     output_token: int
     logprobs: dict[int, Logprob]
     output_embed: Optional[torch.Tensor] = None
+    prcs: Optional[list[torch.Tensor]] = None  # sequence prcs
 
     def __repr__(self) -> str:
         output_embed_shape = \
@@ -1173,6 +1174,7 @@ class CompletionSequenceGroupOutput(
     # Prompt logprob for each prompt query token.
     prompt_logprobs: Optional[PromptLogprobs]
     step_index: Optional[int] = 0
+    prcs: Optional[list[torch.Tensor]] = None  # sequence group prcs
 
     def __repr__(self) -> str:
         return (f"CompletionSequenceGroupOutput(samples={self.samples}, "

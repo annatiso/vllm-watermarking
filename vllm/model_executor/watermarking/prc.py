@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Union
+from typing import Any, Optional, Union
 import numpy as np
 import torch
 from scipy.sparse import csr_matrix
@@ -44,9 +44,13 @@ class WatermarkScheme:
             noise_rate = self.noise_rate,
         )
         self.prc_codewords: dict[int, torch.Tensor] = {}    # seq_group_id -> codeword
+        self.prc_history: dict[int, list[torch.Tensor]] = {}    # seq_group_id -> list of bits generated so far
 
-    def generate_new_codeword(self, seq_group_id, block_id):
-        self.prc_codewords[seq_group_id] = CodewordGen(self.prc_enckey) ^ self.prc_a[block_id]
+    def generate_new_codeword(self, seq_id, block_id):
+        self.prc_codewords[seq_id] = CodewordGen(self.prc_enckey) ^ self.prc_a[block_id]
+        if seq_id not in self.prc_history:
+            self.prc_history[seq_id] = []
+        self.prc_history[seq_id].append(self.prc_codewords[seq_id])
 
 GF = galois.GF(2)
 
@@ -141,6 +145,44 @@ def bin_to_tok(
         binary = ''.join(str(int(bit)) for bit in binary)
     
     return int(binary, 2)
+
+def tokenized_to_bits(tokenized_x: torch.Tensor, token_bits: int) -> torch.Tensor:
+    """Convert a batch of tokenized sequences to their bit representations."""
+
+    *rest, seq_len = tokenized_x.shape
+    bit_len = seq_len * token_bits
+
+    # Expand tokens to bits using broadcasting and bitwise operations
+    shifts = torch.arange(token_bits - 1, -1, -1, device=tokenized_x.device)
+    bits = ((tokenized_x.unsqueeze(-1) >> shifts) & 1).reshape((*rest, bit_len)).to(torch.int8)
+
+    return bits
+
+def bits_to_signed(x: torch.Tensor):
+    return (2 * x - 1)
+
+def decoding_key_to_bitwise(
+    token_bits: int,
+    generator_matrix,
+    parity_check_matrix,
+    one_time_pad,
+    false_positive_rate_key,
+    noise_rate,
+    test_tokens,
+    g,
+    max_bp_iter_key,
+    t,
+):
+    gm_bit = tokenized_to_bits(torch.tensor(generator_matrix, dtype=torch.long), token_bits)
+    otp_bit = tokenized_to_bits(torch.tensor(one_time_pad, dtype=torch.long), token_bits)
+    fpr_key_bit = false_positive_rate_key
+    noise_rate_bit = noise_rate / token_bits
+    test_tokens_bit = tokenized_to_bits(torch.tensor(test_tokens, dtype=torch.long), token_bits)
+    g_bit = g * token_bits
+    max_bp_iter_key_bit = max_bp_iter_key
+    t_bit = t * token_bits
+    return (gm_bit, parity_check_matrix, otp_bit, fpr_key_bit, noise_rate_bit, test_tokens_bit, g_bit, max_bp_iter_key_bit, t_bit)
+
 def token_probs_to_binary_probs(thres_bit, lbounds: torch.Tensor, ubounds: torch.Tensor, probs: torch.Tensor):
 
     vocab_size = probs.shape[1]
@@ -224,7 +266,8 @@ def KeyGen(n, message_length=512, false_positive_rate=1e-9, t=3, g=None, r=None,
 def WatermarkSetup(n, model_id, message_length=32, max_txt_len=1024, false_positive_rate=1e-9, t=3, g=None, r=None, noise_rate=None):
     # Set up the watermarking scheme with the given keys.
     model_id = model_id.replace("/", "::")
-    keys_path = f'vllm/model_executor/watermarking/keys/{model_id}.pkl'
+    fpr = str(false_positive_rate).replace('.', 'd')
+    keys_path = f'vllm/model_executor/watermarking/keys/long_bits/{model_id}--params-n{n}-msglen{message_length}-txtlen{max_txt_len}-fpr{fpr}-t{t}-g{g if g is not None else ""}-r{r if r is not None else ""}-noise{noise_rate if noise_rate is not None else ""}.pkl'
     if not os.path.exists(keys_path):  # Generate watermark key for the first time and save it to a file
         encoding_key_ori, decoding_key_ori = KeyGen(n, message_length, false_positive_rate, t, g, r, noise_rate)  # Sample PRC keys
         n_blocks = int(np.ceil(max_txt_len / n))
@@ -341,21 +384,31 @@ def Decode(decoding_key, posteriors, print_progress=False, max_bp_iter=None):
     return np.array(recovered_string[len(test_bits) + g:])
 
 
-def WatDetect(decoding_key, a_matrix, text, max_txt_len, max_bp_iter):
-    generator_matrix, _, _, _, _, _, _, _, _ = decoding_key
-    txt_len = len(text)
-    n = generator_matrix.shape[0]
-    n_blocks = int(np.ceil(max_txt_len / n))
+def WatDetect(
+    decoding_key: tuple[Any], 
+    a_matrix: torch.Tensor, 
+    text: torch.Tensor, 
+    token_bits: int,
+    max_txt_len: int = 1024,
+    max_bp_iter: Optional[int] = None
+):
+    # bitwise_dec_key = decoding_key_to_bitwise(*decoding_key)
+    text = torch.tensor(text)
+    txt_len = text.shape[0]    # [45, 512, 2, 2980, 5, ...]
+    n = a_matrix.shape[1] // token_bits   # block_size = block_size_multiplier * token_bits
+    n_blocks = max_txt_len // n
     for i in range(txt_len):
+        padded_text = torch.zeros((n,)).long()
         for j in range(i+1, min(i + n, txt_len+1)):
+            padded_text[j-i-1] = text[j-1]
             for k in range(n_blocks):
-                padded_text = F.pad(text[i:j], (0, n - (j - i)), value=0)
-                xor_result = padded_text ^ a_matrix[k]
-                xor_result_processed = torch.where(xor_result == 0, -1, xor_result)
+                xor_result = tokenized_to_bits(padded_text, token_bits) ^ a_matrix[k] # tokenized: 425 bit: [1,0,1,0,..]
+                xor_result_processed = bits_to_signed(xor_result)
                 decoded = Decode(decoding_key, xor_result_processed, print_progress=False, max_bp_iter=max_bp_iter)
                 if decoded is not None:
                     return True
     return False
+
 
 
 ### Model recognition
@@ -368,7 +421,7 @@ def DetectModel(keys_folder, text, max_txt_len=1024, max_bp_iter=None):
     detected_model = None
     for filename in os.listdir(keys_folder):
         if filename.endswith('.pkl'):
-            model_id = filename[:-4]
+            model_id = filename.split('--params')[0]
             model_id = model_id.replace("::", "/")
             model_tokenizer = get_tokenizer(model_id)  # Replace with appropriate model tokenizer
             tokenized_text = model_tokenizer.encode(text)
@@ -378,7 +431,7 @@ def DetectModel(keys_folder, text, max_txt_len=1024, max_bp_iter=None):
             with open(os.path.join(keys_folder, filename), 'rb') as f:
                 _, decoding_key, a_matrix = pickle.load(f)
             print(f'Checking model {model_id}...')
-            if WatDetect(decoding_key, a_matrix, bit_text, max_txt_len, max_bp_iter):
+            if WatDetect(decoding_key, a_matrix, tokenized_text, bit_width, max_txt_len, max_bp_iter):
                 if detected_model is not None:
                     print(f"Warning: multiple models detected: {detected_model} and {model_id}")
                 detected_model = model_id
